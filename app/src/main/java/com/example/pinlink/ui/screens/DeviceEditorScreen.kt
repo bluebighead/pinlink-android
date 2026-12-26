@@ -1,6 +1,10 @@
 package com.example.pinlink.ui.screens
 
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,6 +34,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -55,25 +60,43 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import com.example.pinlink.R
 import com.example.pinlink.data.DeviceDef
 import com.example.pinlink.data.DeviceKind
 import com.example.pinlink.data.ModuleCategory
 import com.example.pinlink.data.PinDef
+import com.example.pinlink.data.PinOcrParser
 import com.example.pinlink.data.PinType
 import com.example.pinlink.ui.AppViewModel
 import com.example.pinlink.ui.theme.pinTypeColor
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private data class EditPin(
     val id: String?,
     val name: String,
     val type: PinType,
     val note: String,
+)
+
+private data class OcrFeedback(
+    val title: String,
+    val message: String,
+    val canUndo: Boolean = false,
+    val previousPins: List<EditPin> = emptyList(),
 )
 
 private const val MAX_PIN_COUNT = 48
@@ -105,9 +128,149 @@ fun DeviceEditorScreen(
     var errorMessage by remember(deviceId) { mutableStateOf<String?>(null) }
     var attempted by remember(deviceId) { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
+    var ocrBusy by remember(deviceId) { mutableStateOf(false) }
+    var ocrFeedback by remember(deviceId) { mutableStateOf<OcrFeedback?>(null) }
+    var pendingCameraFile by remember(deviceId) { mutableStateOf<File?>(null) }
 
     val scrollState = rememberScrollState()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    val applyOcrText: (String) -> Unit = { rawText ->
+        val recognized = PinOcrParser.parse(rawText)
+        val existingFilled = pins.filter { it.name.isNotBlank() }
+        val merge = PinOcrParser.mergeRecognizedPins(
+            existingNames = existingFilled.map { it.name },
+            recognized = recognized,
+            maxCount = MAX_PIN_COUNT,
+        )
+        if (recognized.isEmpty()) {
+            val snippet = rawText.trim().replace(Regex("""\s+"""), " ").take(180)
+            val detail = if (snippet.isNotEmpty()) "\n\n识别到的文字：$snippet" else ""
+            ocrFeedback = OcrFeedback(
+                title = "未识别到引脚",
+                message = "没有从图片中识别到可用的引脚名称。请确保图片清晰、光线充足，并正对引脚丝印或引脚表拍摄。$detail",
+            )
+        } else if (merge.added.isEmpty()) {
+            val reasons = buildList {
+                if (merge.duplicateCount > 0) add("${merge.duplicateCount} 个已存在")
+                if (merge.overflowCount > 0) add("${merge.overflowCount} 个超出 $MAX_PIN_COUNT 个上限")
+            }
+            ocrFeedback = OcrFeedback(
+                title = "没有新增引脚",
+                message = "识别到 ${recognized.size} 个引脚，但没有可添加的新引脚：${reasons.joinToString("、")}。",
+            )
+        } else {
+            val previous = pins
+            val addedPins = merge.added.map { EditPin(id = null, name = it.name, type = it.type, note = "") }
+            pins = existingFilled + addedPins
+            errorMessage = null
+            val skipped = buildList {
+                if (merge.duplicateCount > 0) add("${merge.duplicateCount} 个已存在")
+                if (merge.overflowCount > 0) add("${merge.overflowCount} 个超出 $MAX_PIN_COUNT 个上限")
+            }
+            val preview = merge.added.take(10).joinToString("、") { "${it.name}（${it.type.label}）" }
+            val list = if (merge.added.size > 10) {
+                "$preview 等共 ${merge.added.size} 个引脚"
+            } else {
+                preview
+            }
+            val footer = if (skipped.isNotEmpty()) "\n\n已跳过：${skipped.joinToString("、")}。" else ""
+            ocrFeedback = OcrFeedback(
+                title = "已识别并添加 ${merge.added.size} 个引脚",
+                message = "$list$footer\n\n请核对引脚名称与类型，可在下方列表继续修改。",
+                canUndo = true,
+                previousPins = previous,
+            )
+        }
+    }
+
+    val recognizeImage: (Uri, File?) -> Unit = { uri, tempFile ->
+        ocrBusy = true
+        scope.launch {
+            val image = withContext(Dispatchers.IO) {
+                try {
+                    InputImage.fromFilePath(context, uri)
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            if (image == null) {
+                ocrBusy = false
+                tempFile?.delete()
+                ocrFeedback = OcrFeedback(
+                    title = "识别失败",
+                    message = "无法读取该图片，请重新拍照或选择其他图片。",
+                )
+            } else {
+                val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+                recognizer.process(image)
+                    .addOnSuccessListener { result -> applyOcrText(result.text) }
+                    .addOnFailureListener {
+                        ocrFeedback = OcrFeedback(
+                            title = "识别失败",
+                            message = "图片识别失败，请检查图片是否清晰后重试。",
+                        )
+                    }
+                    .addOnCompleteListener {
+                        ocrBusy = false
+                        recognizer.close()
+                        tempFile?.delete()
+                    }
+            }
+        }
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        val file = pendingCameraFile
+        pendingCameraFile = null
+        if (success && file != null && file.exists()) {
+            try {
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                recognizeImage(uri, file)
+            } catch (e: Exception) {
+                file.delete()
+                ocrFeedback = OcrFeedback(
+                    title = "识别失败",
+                    message = "无法读取拍摄的照片，请重试。",
+                )
+            }
+        } else {
+            file?.delete()
+        }
+    }
+
+    val pickImageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) recognizeImage(uri, null)
+    }
+
+    val startCamera: () -> Unit = {
+        val dir = File(context.cacheDir, "ocr").apply { mkdirs() }
+        val file = File(dir, "ocr_${System.currentTimeMillis()}.jpg")
+        try {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            pendingCameraFile = file
+            takePictureLauncher.launch(uri)
+        } catch (e: Exception) {
+            pendingCameraFile = null
+            file.delete()
+            ocrFeedback = OcrFeedback(
+                title = "无法打开相机",
+                message = "请确认设备已安装相机应用，或改用“相册识别”。",
+            )
+        }
+    }
+
+    val pickFromGallery: () -> Unit = {
+        try {
+            pickImageLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        } catch (e: Exception) {
+            ocrFeedback = OcrFeedback(
+                title = "无法打开相册",
+                message = "请确认设备有可用的相册或文件选择器后重试。",
+            )
+        }
+    }
 
     val isDirty = name != (existing?.name ?: "") ||
         subtitle != (existing?.subtitle ?: "") ||
@@ -357,6 +520,13 @@ fun DeviceEditorScreen(
             }
             Spacer(Modifier.height(10.dp))
 
+            OcrPinImportCard(
+                busy = ocrBusy,
+                onTakePhoto = startCamera,
+                onPickGallery = pickFromGallery,
+            )
+            Spacer(Modifier.height(10.dp))
+
             pins.forEachIndexed { index, pin ->
                 PinEditorCard(
                     index = index,
@@ -429,6 +599,134 @@ fun DeviceEditorScreen(
                 }
             },
         )
+    }
+
+    ocrFeedback?.let { feedback ->
+        AlertDialog(
+            onDismissRequest = { ocrFeedback = null },
+            title = { Text(feedback.title) },
+            text = { Text(feedback.message) },
+            confirmButton = {
+                TextButton(onClick = { ocrFeedback = null }) {
+                    Text(if (feedback.canUndo) "完成" else "知道了")
+                }
+            },
+            dismissButton = if (feedback.canUndo) {
+                {
+                    TextButton(
+                        onClick = {
+                            pins = feedback.previousPins
+                            ocrFeedback = null
+                        },
+                    ) {
+                        Text("撤销")
+                    }
+                }
+            } else {
+                null
+            },
+        )
+    }
+}
+
+@Composable
+private fun OcrPinImportCard(
+    busy: Boolean,
+    onTakePhoto: () -> Unit,
+    onPickGallery: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                ) {
+                    Text(
+                        text = "OCR",
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "OCR 识别引脚",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "拍下引脚丝印或引脚表，自动提取并添加到下方列表。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (busy) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "正在识别图片中的引脚…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onTakePhoto,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_ocr_camera),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("拍照识别")
+                    }
+                    OutlinedButton(
+                        onClick = onPickGallery,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_ocr_gallery),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("相册识别")
+                    }
+                }
+            }
+        }
     }
 }
 
