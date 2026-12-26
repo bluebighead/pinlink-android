@@ -1,0 +1,590 @@
+package com.example.pinlink.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.pinlink.data.DeviceDef
+import com.example.pinlink.data.DeviceKind
+import com.example.pinlink.data.ModuleCategory
+import com.example.pinlink.data.PinDef
+import com.example.pinlink.data.PinType
+import com.example.pinlink.ui.AppViewModel
+import com.example.pinlink.ui.theme.pinTypeColor
+import java.util.UUID
+import kotlinx.coroutines.launch
+
+private data class EditPin(
+    val id: String?,
+    val name: String,
+    val type: PinType,
+    val note: String,
+)
+
+private const val MAX_PIN_COUNT = 48
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DeviceEditorScreen(
+    viewModel: AppViewModel,
+    kind: DeviceKind,
+    deviceId: String,
+    onBack: () -> Unit,
+) {
+    val existing = remember(deviceId) {
+        if (deviceId == "new") null else viewModel.customDevice(deviceId)
+    }
+    val initialPins = remember(deviceId) {
+        existing?.pins?.map { EditPin(it.id, it.name, it.type, it.note) }
+            ?: listOf(EditPin(id = null, name = "", type = PinType.SIGNAL, note = ""))
+    }
+    val initialCategory = remember(deviceId) {
+        existing?.category ?: ModuleCategory.OTHER
+    }
+
+    var name by remember(deviceId) { mutableStateOf(existing?.name ?: "") }
+    var subtitle by remember(deviceId) { mutableStateOf(existing?.subtitle ?: "") }
+    var badge by remember(deviceId) { mutableStateOf(existing?.badge ?: "") }
+    var category by remember(deviceId) { mutableStateOf(initialCategory) }
+    var pins by remember(deviceId) { mutableStateOf(initialPins) }
+    var errorMessage by remember(deviceId) { mutableStateOf<String?>(null) }
+    var attempted by remember(deviceId) { mutableStateOf(false) }
+    var showDiscardDialog by remember { mutableStateOf(false) }
+
+    val scrollState = rememberScrollState()
+    val scope = rememberCoroutineScope()
+
+    val isDirty = name != (existing?.name ?: "") ||
+        subtitle != (existing?.subtitle ?: "") ||
+        badge != (existing?.badge ?: "") ||
+        (kind == DeviceKind.MODULE && category != initialCategory) ||
+        pins != initialPins
+
+    val handleBack = {
+        if (isDirty) showDiscardDialog = true else onBack()
+    }
+    BackHandler(enabled = isDirty) { showDiscardDialog = true }
+
+    val save: () -> Unit = submit@{
+        attempted = true
+        val trimmedName = name.trim()
+        val cleanedPins = pins.map { it.copy(name = it.name.trim(), note = it.note.trim()) }
+        val duplicateNames = cleanedPins
+            .filter { it.name.isNotEmpty() }
+            .groupBy { it.name.lowercase() }
+            .filter { it.value.size > 1 }
+            .keys
+        val firstEmptyIndex = cleanedPins.indexOfFirst { it.name.isEmpty() }
+        val error = when {
+            trimmedName.isEmpty() -> "请填写器件名称。"
+            cleanedPins.isEmpty() -> "至少添加 1 个引脚。"
+            firstEmptyIndex >= 0 -> "第 ${firstEmptyIndex + 1} 个引脚还没有填写名称，请补全或删除该行。"
+            duplicateNames.isNotEmpty() -> "引脚名称不能重复：${duplicateNames.joinToString("、")}。"
+            cleanedPins.size > MAX_PIN_COUNT -> "引脚数量不能超过 $MAX_PIN_COUNT 个。"
+            else -> null
+        }
+        if (error != null) {
+            errorMessage = error
+            scope.launch { scrollState.animateScrollTo(0) }
+            return@submit
+        }
+
+        val finalId = existing?.id ?: buildString {
+            append("custom-")
+            append(if (kind == DeviceKind.CORE) "core-" else "module-")
+            append(UUID.randomUUID())
+        }
+        val finalBadge = badge.trim().uppercase().ifEmpty { deriveBadge(trimmedName) }.take(4)
+        val finalPins = cleanedPins.map { pin ->
+            PinDef(
+                id = pin.id ?: "pin-${UUID.randomUUID()}",
+                name = pin.name,
+                type = pin.type,
+                group = "",
+                note = pin.note,
+            )
+        }
+        val device = DeviceDef(
+            id = finalId,
+            kind = kind,
+            name = trimmedName,
+            subtitle = subtitle.trim().ifEmpty { "自定义${kind.label}" },
+            badge = finalBadge,
+            pins = finalPins,
+            category = if (kind == DeviceKind.MODULE) category else null,
+            builtIn = false,
+        )
+        errorMessage = null
+        viewModel.saveCustomDevice(device)
+        onBack()
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        text = if (existing == null) "新建${kind.label}" else "编辑${kind.label}",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                },
+                navigationIcon = {
+                    IconButton(onClick = { handleBack() }) {
+                        Icon(imageVector = Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    TextButton(onClick = { save() }) {
+                        Text("保存", fontWeight = FontWeight.Bold)
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                ),
+            )
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .imePadding()
+                .verticalScroll(scrollState)
+                .padding(horizontal = 16.dp),
+        ) {
+            Spacer(Modifier.height(6.dp))
+
+            errorMessage?.let { message ->
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Warning,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+
+            EditorSectionTitle(
+                title = "基本信息",
+                hint = "名称与标识会显示在器件卡片、连线视图和导出内容中。",
+            )
+            Spacer(Modifier.height(8.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = {
+                            name = it.take(24)
+                            if (errorMessage != null) errorMessage = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("名称") },
+                        placeholder = {
+                            Text(if (kind == DeviceKind.CORE) "例如：STM32F407 核心板" else "例如：光敏传感器模块")
+                        },
+                        singleLine = true,
+                        isError = attempted && name.isBlank(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = editorFieldColors(),
+                    )
+                    OutlinedTextField(
+                        value = subtitle,
+                        onValueChange = { subtitle = it.take(40) },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("简介（可选）") },
+                        placeholder = {
+                            Text(if (kind == DeviceKind.CORE) "例如：Cortex-M4 · 3.3V" else "例如：3.3–5V · 模拟输出")
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = editorFieldColors(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = badge,
+                            onValueChange = { badge = it.uppercase().take(4) },
+                            modifier = Modifier.weight(1f),
+                            label = { Text("卡片标识（≤4 字符）") },
+                            placeholder = { Text("留空自动生成") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = editorFieldColors(),
+                        )
+                    }
+                    if (kind == DeviceKind.MODULE) {
+                        Text(
+                            text = "模块分类",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ModuleCategory.entries.forEach { option ->
+                                FilterChip(
+                                    selected = category == option,
+                                    onClick = { category = option },
+                                    label = { Text(option.label) },
+                                    shape = RoundedCornerShape(50),
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    EditorSectionTitle(
+                        title = "引脚定义",
+                        hint = "名称会直接写入导出的 TXT，例如 PA0、VCC、TRIG。",
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                ) {
+                    Text(
+                        text = "${pins.size} 个",
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+
+            pins.forEachIndexed { index, pin ->
+                PinEditorCard(
+                    index = index,
+                    pin = pin,
+                    attempted = attempted,
+                    canRemove = pins.size > 1,
+                    onChange = { updated ->
+                        pins = pins.toMutableList().also { it[index] = updated }
+                        if (errorMessage != null) errorMessage = null
+                    },
+                    onRemove = {
+                        pins = pins.filterIndexed { i, _ -> i != index }
+                        if (errorMessage != null) errorMessage = null
+                    },
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+
+            OutlinedButton(
+                onClick = {
+                    if (pins.size < MAX_PIN_COUNT) {
+                        pins = pins + EditPin(id = null, name = "", type = PinType.SIGNAL, note = "")
+                    }
+                },
+                enabled = pins.size < MAX_PIN_COUNT,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(vertical = 12.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Add,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("添加引脚")
+            }
+
+            Spacer(Modifier.height(20.dp))
+            Button(
+                onClick = { save() },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(vertical = 14.dp),
+            ) {
+                Text("保存${kind.label}", fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(28.dp))
+        }
+    }
+
+    if (showDiscardDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardDialog = false },
+            title = { Text("放弃修改？") },
+            text = { Text("当前填写的内容尚未保存，返回后将丢失。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDiscardDialog = false
+                        onBack()
+                    },
+                ) {
+                    Text("放弃", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardDialog = false }) {
+                    Text("继续编辑")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun EditorSectionTitle(title: String, hint: String) {
+    Column {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = hint,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun editorFieldColors() = OutlinedTextFieldDefaults.colors(
+    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+    focusedContainerColor = MaterialTheme.colorScheme.surface,
+)
+
+@Composable
+private fun PinEditorCard(
+    index: Int,
+    pin: EditPin,
+    attempted: Boolean,
+    canRemove: Boolean,
+    onChange: (EditPin) -> Unit,
+    onRemove: () -> Unit,
+) {
+    val blankError = attempted && pin.name.isBlank()
+    val shape = RoundedCornerShape(16.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surface)
+            .border(
+                width = if (blankError) 1.5.dp else 1.dp,
+                color = if (blankError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outlineVariant,
+                shape = shape,
+            )
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = (index + 1).toString(),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            OutlinedTextField(
+                value = pin.name,
+                onValueChange = { onChange(pin.copy(name = it.take(12))) },
+                modifier = Modifier.weight(1f),
+                label = { Text("引脚名称") },
+                placeholder = { Text("如 VCC / TRIG / PA0") },
+                singleLine = true,
+                isError = blankError,
+                shape = RoundedCornerShape(12.dp),
+                colors = editorFieldColors(),
+            )
+            IconButton(onClick = onRemove, enabled = canRemove) {
+                Icon(
+                    imageVector = Icons.Filled.Delete,
+                    contentDescription = "删除第 ${index + 1} 个引脚",
+                    tint = if (canRemove) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
+                    },
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            PinTypeSelector(
+                selected = pin.type,
+                onSelect = { onChange(pin.copy(type = it)) },
+            )
+            OutlinedTextField(
+                value = pin.note,
+                onValueChange = { onChange(pin.copy(note = it.take(24))) },
+                modifier = Modifier.weight(1f),
+                label = { Text("备注（可选）") },
+                placeholder = { Text("如 5V 供电") },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                colors = editorFieldColors(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PinTypeSelector(
+    selected: PinType,
+    onSelect: (PinType) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PinType.entries.forEach { type ->
+            val active = type == selected
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(if (active) pinTypeColor(type) else Color.Transparent)
+                    .clickable { onSelect(type) }
+                    .padding(horizontal = 7.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = type.label,
+                    color = if (active) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Clip,
+                )
+            }
+        }
+    }
+}
+
+private fun deriveBadge(name: String): String {
+    val ascii = name.filter { it.code < 128 && it.isLetterOrDigit() }.uppercase()
+    if (ascii.isNotEmpty()) return ascii.take(4)
+    val compact = name.filterNot { it.isWhitespace() }
+    return compact.take(2).ifEmpty { "IC" }
+}
