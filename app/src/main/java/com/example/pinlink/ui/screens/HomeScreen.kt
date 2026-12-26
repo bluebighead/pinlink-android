@@ -321,7 +321,7 @@ private fun HeroHeader() {
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "选核心板、加模块、点引脚完成连接，最后一键导出 TXT 接线表。",
+            text = "选核心板、加模块、点引脚完成连接，最后一键导出 TXT、MD、图片、PDF 或 Word 接线表。",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

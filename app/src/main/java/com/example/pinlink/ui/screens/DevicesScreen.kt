@@ -161,7 +161,7 @@ fun DevicesScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "内置器件只读；自定义器件保存在本机，可直接用于连线与 TXT 导出。",
+                                text = "内置器件只读；自定义器件保存在本机，可直接用于连线与接线表导出。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                             )

@@ -1,11 +1,14 @@
 package com.example.pinlink.ui.screens
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -20,7 +23,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -31,19 +33,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -52,7 +49,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -71,7 +67,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,9 +79,9 @@ import com.example.pinlink.data.ModuleInstance
 import com.example.pinlink.data.PinDef
 import com.example.pinlink.data.PinRef
 import com.example.pinlink.data.ResolvedConnection
-import com.example.pinlink.data.buildExportContent
-import com.example.pinlink.data.defaultLabeled
 import com.example.pinlink.data.resolveConnections
+import com.example.pinlink.export.ExportFileBuilder
+import com.example.pinlink.export.ExportFormat
 import com.example.pinlink.ui.AppViewModel
 import com.example.pinlink.ui.SelectedPinUi
 import com.example.pinlink.ui.components.DeviceBadge
@@ -103,7 +98,20 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private data class PendingExport(val filename: String, val content: String)
+private data class PendingExport(val filename: String, val mimeType: String, val bytes: ByteArray)
+
+private data class ExportDocumentRequest(val filename: String, val mimeType: String)
+
+private class CreateExportDocument : ActivityResultContract<ExportDocumentRequest, Uri?>() {
+    override fun createIntent(context: Context, input: ExportDocumentRequest): Intent =
+        Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(input.mimeType)
+            .putExtra(Intent.EXTRA_TITLE, input.filename)
+
+    override fun parseResult(resultCode: Int, intent: Intent?): Uri? =
+        if (resultCode == Activity.RESULT_OK) intent?.data else null
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -128,14 +136,14 @@ fun WorkspaceScreen(
     var pendingExport by remember { mutableStateOf<PendingExport?>(null) }
 
     val exportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("text/plain"),
+        contract = CreateExportDocument(),
     ) { uri ->
         val pending = pendingExport
         if (uri != null && pending != null) {
             val result = runCatching {
                 val stream = context.contentResolver.openOutputStream(uri)
                     ?: error("无法打开输出文件")
-                stream.use { it.write(pending.content.toByteArray(Charsets.UTF_8)) }
+                stream.use { it.write(pending.bytes) }
             }
             viewModel.notify(
                 if (result.isSuccess) "已保存：${pending.filename}" else "保存失败，请重试",
@@ -309,14 +317,21 @@ fun WorkspaceScreen(
             onCopy = { content ->
                 val clipboard = context.getSystemService(ClipboardManager::class.java)
                 clipboard?.setPrimaryClip(ClipData.newPlainText("接线表", content))
-                Toast.makeText(context, "已复制接线表文本", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "已复制文本内容", Toast.LENGTH_SHORT).show()
             },
-            onSave = { content ->
+            onSave = { format, labeled, generatedAt ->
                 val timestamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
-                val filename = "接线表_${sanitizeFileName(core.name)}_$timestamp.txt"
-                pendingExport = PendingExport(filename, content)
-                showExportSheet = false
-                exportLauncher.launch(filename)
+                val filename = "接线表_${sanitizeFileName(core.name)}_$timestamp.${format.extension}"
+                val bytes = runCatching {
+                    ExportFileBuilder.build(format, core, instances, connections, labeled, generatedAt)
+                }.getOrNull()
+                if (bytes == null) {
+                    viewModel.notify("生成导出文件失败，请重试")
+                } else {
+                    pendingExport = PendingExport(filename, format.mimeType, bytes)
+                    showExportSheet = false
+                    exportLauncher.launch(ExportDocumentRequest(filename, format.mimeType))
+                }
             },
         )
     }
@@ -952,7 +967,7 @@ private fun ExportBottomBar(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = if (connectionCount > 0) "可导出为 TXT，保存到文件管理器" else "至少连接 1 根后才能导出",
+                    text = if (connectionCount > 0) "支持 TXT、MD、图片、PDF、Word 导出" else "至少连接 1 根后才能导出",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -966,192 +981,9 @@ private fun ExportBottomBar(
                 shape = RoundedCornerShape(14.dp),
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
             ) {
-                Text("导出 TXT", fontWeight = FontWeight.SemiBold)
+                Text("导出接线表", fontWeight = FontWeight.SemiBold)
             }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ExportSheet(
-    core: DeviceDef,
-    instances: List<ModuleInstance>,
-    connections: List<Connection>,
-    onDismiss: () -> Unit,
-    onCopy: (String) -> Unit,
-    onSave: (String) -> Unit,
-) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var labeled by remember { mutableStateOf(defaultLabeled(instances)) }
-    val content = buildExportContent(connections, core, instances, labeled)
-    val firstToken = instances.firstOrNull()?.exportToken ?: "HC-SR04"
-    val labeledExample = "PA0-$firstToken.TRIG"
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
-        dragHandle = { BottomSheetDefaults.DragHandle() },
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 18.dp)
-                .navigationBarsPadding(),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "导出接线表",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "${connections.size} 根连线 · TXT 文本",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                IconButton(onClick = onDismiss) {
-                    Icon(imageVector = Icons.Filled.Close, contentDescription = "关闭")
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = "导出格式",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FormatOption(
-                    title = "简洁格式",
-                    example = "PA0-TRIG",
-                    selected = !labeled,
-                    onClick = { labeled = false },
-                    modifier = Modifier.weight(1f),
-                )
-                FormatOption(
-                    title = "带模块名",
-                    example = "PA0-模块.TRIG",
-                    selected = labeled,
-                    onClick = { labeled = true },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = if (labeled) {
-                    "每行附带模块名称，例如 $labeledExample；同型号有多块时自动加 #1、#2 编号，避免混淆。"
-                } else {
-                    "每行只保留核心板引脚与模块引脚，例如 PA0-TRIG；使用多个模块时建议改用带模块名格式。"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(12.dp))
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = Color(0xFF0F1B2D),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 190.dp)
-                        .verticalScroll(rememberScrollState())
-                        .padding(14.dp),
-                ) {
-                    Text(
-                        text = content,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp,
-                        lineHeight = 20.sp,
-                        color = Color(0xFFE2ECF7),
-                    )
-                }
-            }
-            Spacer(Modifier.height(14.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                OutlinedButton(
-                    onClick = { onCopy(content) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(vertical = 12.dp),
-                ) {
-                    Text("复制文本")
-                }
-                Button(
-                    onClick = { onSave(content) },
-                    modifier = Modifier.weight(1.35f),
-                    shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(vertical = 12.dp),
-                ) {
-                    Text("保存为 TXT", fontWeight = FontWeight.SemiBold)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun FormatOption(
-    title: String,
-    example: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        onClick = onClick,
-        modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
-        color = if (selected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
-        border = BorderStroke(
-            width = if (selected) 1.6.dp else 1.dp,
-            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-        ),
-    ) {
-        Column(modifier = Modifier.padding(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = title,
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                )
-                if (selected) {
-                    Icon(
-                        imageVector = Icons.Filled.Check,
-                        contentDescription = "当前格式",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.height(3.dp))
-            Text(
-                text = example,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
